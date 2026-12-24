@@ -156,22 +156,21 @@ pick() {  # $1 = prompt; echoes a session name or nothing
   fi
 }
 
-# Key hints in the session's own status bar, so they stay visible after it is opened.
-# Per session (set -t), so sessions nobody opens from here keep their own look.
+# The hub look for a session's status bar: its name on the left, clickable "menu" and "switch"
+# on the right. Installed as two tmux hooks (attach, and switching session, including through
+# tmux's own picker), so every session you reach looks the same. Hook slot [7] leaves other hooks
+# alone. Fixed strings only: no session name or terminal text is ever put into a command.
+HUB_LOOK='set-option status on ; set-option mouse on ; set-option status-style "bg=#1A1D3A,fg=#C8CCF0" ; set-option status-left "#[bg=#2A1E5C,fg=#40E0C8,bold] #S #[default] " ; set-option status-left-length 40 ; set-option status-right "#[range=user|hubmenu]#[fg=#FFB840,bold] ◂ menu #[fg=#8890C0,nobold]Ctrl-b d#[norange]   #[range=user|hubswitch]#[fg=#FFB840,bold]⇄ switch #[fg=#8890C0,nobold]Ctrl-b s#[norange] " ; set-option status-right-length 80'
 hint_bar() {
-  local t="=$1:"   # options take a pane-style target; a bare =name is refused
-  tmux set-option -q -t "$t" status on \; \
-    set-option -q -t "$t" status-style 'bg=#1A1D3A,fg=#C8CCF0' \; \
-    set-option -q -t "$t" status-left '#[bg=#2A1E5C,fg=#40E0C8,bold] #S #[default] ' \; \
-    set-option -q -t "$t" status-left-length 40 \; \
-    set-option -q -t "$t" mouse on \; \
-    set-option -q -t "$t" status-right '#[range=user|hubmenu]#[fg=#FFB840,bold] ◂ menu #[fg=#8890C0,nobold]Ctrl-b d#[norange]   #[range=user|hubswitch]#[fg=#FFB840,bold]⇄ switch #[fg=#8890C0,nobold]Ctrl-b s#[norange]   #[range=user|hubscroll]#[fg=#FFB840,bold]↕ scroll #[fg=#8890C0,nobold]Ctrl-b [ (q ends)#[norange] ' \; \
-    set-option -q -t "$t" status-right-length 100 2>/dev/null
-  # Clicks on those labels: one root-table binding, dispatching on the range name. Any other status
-  # click keeps tmux's default (select the clicked window). Fixed strings only; re-applied on every open
-  # because a tmux server restart drops it.
+  tmux set-hook -g 'client-attached[7]' "$HUB_LOOK" \; \
+    set-hook -g 'client-session-changed[7]' "$HUB_LOOK" 2>/dev/null
+  # The session being opened gets the look now too (the hooks fire on the attach/switch itself).
+  tmux if-shell -F -t "=$1:" 1 "$HUB_LOOK" 2>/dev/null
+  # Clicks on the two labels: one root binding dispatching on the range name; any other status
+  # click keeps tmux's default (select the clicked window). Re-applied on every open, because a
+  # tmux server restart drops it.
   tmux bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},hubmenu}' 'detach-client' \
-    "if-shell -F '#{==:#{mouse_status_range},hubswitch}' 'choose-tree -Zs' \"if-shell -F '#{==:#{mouse_status_range},hubscroll}' 'copy-mode' 'select-window -t ='\"" 2>/dev/null
+    "if-shell -F '#{==:#{mouse_status_range},hubswitch}' 'choose-tree -Zs' 'select-window -t ='" 2>/dev/null
 }
 
 target_client() {   # the terminal the sidebar drives: the most recently used tmux client

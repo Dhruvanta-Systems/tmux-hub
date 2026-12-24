@@ -71,13 +71,14 @@ tmux-hub --sidebar    # narrow live list for the left pane of a split
 | `q` | quit |
 
 Inside a session: `Ctrl-b d` returns to the menu, `Ctrl-b s` switches with previews,
-`Ctrl-b [` scrolls (`q` ends). Sessions opened from the hub show these as clickable labels
-in their status bar: **menu**, **switch** and **scroll**. To make the labels clickable,
-the hub turns tmux mouse mode on for each session it opens, and adds one root binding
-for status-bar clicks that acts only on those labels (any other status click keeps
-tmux's default). That binding is server-wide and replaces any custom `MouseDown1Status`
-binding you set yourself. With mouse mode on, the wheel scrolls tmux history; hold Shift while
-dragging to select text for your terminal's clipboard.
+`Ctrl-b [` scrolls back through earlier output (`q` ends; the mouse wheel does the same).
+The status bar shows **menu** and **switch** as clickable labels. The hub adds this look
+through two tmux hooks (slot 7 of `client-attached` and `client-session-changed`), so
+every session you reach, including through tmux's own picker, looks the same. It also
+turns tmux mouse mode on for those sessions and adds one server-wide root binding for
+status-bar clicks that acts only on those labels; any other status click keeps tmux's
+default. That binding replaces any custom `MouseDown1Status` binding you set yourself.
+With mouse mode on, hold Shift while dragging to select text for your terminal's clipboard.
 
 ### Sidebar and split
 

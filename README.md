@@ -134,4 +134,7 @@ Start-menu shortcut. Your presets file and log are left alone.
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). If you redistribute
+tmux-hub or a modified version, keep the NOTICE file (it credits Dhruvanta Systems).
+Versions published before this change remain available under the MIT licence they were
+released with.

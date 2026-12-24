@@ -75,7 +75,8 @@ Inside a session: `Ctrl-b d` returns to the menu, `Ctrl-b s` switches with previ
 in their status bar: **menu**, **switch** and **scroll**. To make the labels clickable,
 the hub turns tmux mouse mode on for each session it opens, and adds one root binding
 for status-bar clicks that acts only on those labels (any other status click keeps
-tmux's default). With mouse mode on, the wheel scrolls tmux history; hold Shift while
+tmux's default). That binding is server-wide and replaces any custom `MouseDown1Status`
+binding you set yourself. With mouse mode on, the wheel scrolls tmux history; hold Shift while
 dragging to select text for your terminal's clipboard.
 
 ### Sidebar and split

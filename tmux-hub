@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# tmux-hub: a menu for every tmux session on this machine.
+# Lists sessions, opens one (you type into it directly), starts new ones (shell, or any
+# program from your presets), sends a quick line without opening, peeks, and closes.
+# Rows are clickable with the mouse and always one line, sized to the window.
+#
+# No network listener by design: it runs in your own terminal, so nothing new is
+# reachable from a browser or another machine.
+#
+#   tmux-hub                 open the menu
+#   tmux-hub --sidebar       narrow live list for the left pane of a split; a click or number
+#                            moves the right-hand pane (the most recently used tmux client)
+#   Inside a session:        Ctrl-b d = back to the menu, Ctrl-b s = switch with previews
+#                            (shown in the session's status bar once opened from here)
+#
+# New-session presets: ~/.config/tmux-hub/presets, one "label|command" per line;
+# {name} is replaced by the new session's name. See the README.
+set -uo pipefail
+
+# Interactive only: every key it sends comes from a person at this terminal. Refuse piped or
+# scripted input, so no script can use the menu to answer another session's prompt.
+[ -t 0 ] && [ -t 1 ] || { echo "tmux-hub: run it in a terminal (input from a script or pipe is refused)" >&2; exit 2; }
+
+SEP='|'   # non-whitespace (an empty field cannot collapse); tmux escapes control chars, so not \x1f
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-hub.log"
+PRESETS="${XDG_CONFIG_HOME:-$HOME/.config}/tmux-hub/presets"
+# The log holds session names and folders: owner-only. umask is set in a subshell only, so the
+# shells of sessions started from here keep the normal umask (mktemp files are 0600 anyway).
+( umask 077; mkdir -p "$(dirname "$LOG")"; : >>"$LOG" )
+FRAME=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/tmux-hub.XXXXXX")
+# Heuristic only: lines that usually mean a program is waiting for you.
+WAIT_RE='Do you want|Would you like|\(y/n\)|\[[Yy]/[Nn]\]|\[y/N\]|Press Enter|Esc to cancel|Enter to confirm|❯ [0-9]\.|Allow (once|always)|Approve|password:|Password:|passphrase'
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
+
+# ── look ──────────────────────────────────────────────────────────────────────
+# 24-bit palette matching the logo. R resets bold + colour but KEEPS the row background,
+# so a shaded row stays shaded to its end; EOL fills the rest of the line, then resets all.
+fg() { printf '\033[38;2;%s;%s;%sm' "$1" "$2" "$3"; }
+bg() { printf '\033[48;2;%s;%s;%sm' "$1" "$2" "$3"; }
+R=$'\033[22;39m'; B=$'\033[1m'; EOL=$'\033[K\033[0m'
+VIOLET=$(fg 132 140 230); AMBER=$(fg 255 184 64); TEAL=$(fg 64 224 200)
+GREY=$(fg 120 126 160); WHITE=$(fg 236 238 255); PINK=$(fg 244 114 182)
+ZEBRA=$(bg 24 27 58); CHIP=$(bg 42 30 92); NOBG=$'\033[49m'
+dim() { printf '%s%s%s' "$GREY" "$1" "$R"; }
+bold() { printf '%s%s%s' "$B" "$1" "$R"; }
+key() { printf '%s%s %s %s %s%s%s' "$CHIP" "$B$AMBER" "$1" "$R" "$NOBG" "$GREY$2" "$R"; }
+cmd_colour() {   # colour per program, so a glance tells claude from codex from a shell
+  case "$1" in
+    claude*) fg 232 135 91 ;;  codex*) fg 74 222 128 ;;  agy*|antigravity*) fg 96 165 250 ;;
+    bash|zsh|sh|fish) printf '%s' "$GREY" ;;  *) printf '%s' "$PINK" ;;
+  esac
+}
+quiet_colour() { # fresh activity is bright; long-quiet sessions fade
+  if   [ "$1" -lt 60 ];   then fg 74 222 128
+  elif [ "$1" -lt 600 ];  then printf '%s' "$TEAL"
+  elif [ "$1" -lt 3600 ]; then printf '%s' "$WHITE"
+  else printf '%s' "$GREY"; fi
+}
+# Fit text to exactly N terminal cells: drop wide glyphs (emoji/CJK would break the count),
+# cut, then pad. One cell is always left free so a row never touches the last column and wraps.
+fit() { perl -CSA -e 'my ($t,$n)=@ARGV; $t=~s/[\p{Ea=W}\p{Ea=F}\x{FE0F}\x{200D}]//g; $t=~s/\s+/ /g;
+  $n=0 if $n<0; $t=substr($t,0,$n); printf "%-*s", $n, $t;' -- "$1" "$2"; }
+cols() { tput cols 2>/dev/null || echo 120; }
+
+# ── mouse ─────────────────────────────────────────────────────────────────────
+mouse_on()  { printf '\033[?1000h\033[?1006h\033[?25l'; }   # SGR clicks on, cursor hidden
+mouse_off() { printf '\033[?1000l\033[?1006l\033[?25h'; }
+cleanup() { mouse_off; rm -f "$FRAME"; }
+trap cleanup EXIT
+trap ':' WINCH   # a resize interrupts the wait below, so the screen is redrawn at the new width
+# One action: sets KEY (a character) or CLICK (screen row of a left click). Returns 1 on timeout.
+read_action() {
+  KEY=""; CLICK=""
+  local c r seq=""
+  IFS= read -rsn1 -t "$1" c || return 1
+  if [ "$c" != $'\033' ]; then KEY="$c"; return 0; fi
+  IFS= read -rsn1 -t 0.05 r || { KEY=esc; return 0; }
+  [ "$r" = "[" ] || return 0
+  IFS= read -rsn1 -t 0.05 r || return 0
+  if [ "$r" = "<" ]; then                      # SGR mouse: ESC [ < button ; x ; y (M|m)
+    while IFS= read -rsn1 -t 0.05 c; do seq+="$c"; [[ "$c" == [Mm] ]] && break; done
+    local b _x y; IFS=';' read -r b _x y <<<"${seq%[Mm]}"
+    # Only a plain number is accepted: the row is used in arithmetic, and pasted text can forge a report.
+    [ "${seq: -1}" = M ] && [ "$b" = 0 ] && [[ "$y" =~ ^[0-9]{1,4}$ ]] && CLICK=$((10#$y))
+    return 0
+  fi
+  while [[ ! "$r" =~ [A-Za-z~] ]] && IFS= read -rsn1 -t 0.02 r; do :; done   # drain other keys
+  return 0
+}
+# Run a typed prompt or a full-screen program with the menu's mouse/cursor modes off.
+plain() { mouse_off; printf '\033[0m'; clear; "$@"; mouse_on; }
+
+pause() { read -rsn1 -p "$(dim '  press any key')" _; echo; }
+
+# ── sessions ──────────────────────────────────────────────────────────────────
+NAMES=(); SIDEBAR=0; COMPACT=0; CURRENT=""; WAITING=0
+list_sessions() {
+  NAMES=(); WAITING=0
+  # The name goes LAST, so a name that contains the separator still reads whole.
+  local fmt="#{session_attached}${SEP}#{session_windows}${SEP}#{window_activity}${SEP}#{pane_current_command}${SEP}#{session_name}"
+  local out; out=$(tmux list-sessions -F "$fmt" 2>/dev/null) || out=""
+  local now w i=0 name att _wins act cmd idle flag last
+  now=$(date +%s); w=$(cols)
+  [ -z "$out" ] && { echo "  (no tmux sessions)"; return; }
+  [ "$COMPACT" = 1 ] || printf '%s%s%s\n' "$GREY" "$(fit "  #   session                    running  quiet     open                 last line" $((w - 1)))" "$EOL"
+  while IFS="$SEP" read -r att _wins act cmd name; do
+    [ -n "$name" ] || continue
+    i=$((i + 1)); NAMES+=("$name")
+    idle=$(( now - act )); local qc; qc=$(quiet_colour "$idle")
+    if   [ $idle -lt 60 ];    then idle="${idle}s"
+    elif [ $idle -lt 3600 ];  then idle="$((idle / 60))m"
+    elif [ $idle -lt 86400 ]; then idle="$((idle / 3600))h"
+    elif [ $idle -lt 8640000 ]; then idle="$((idle / 86400))d"
+    else idle="-"; fi
+    flag=' '
+    local tail; tail=$(tmux capture-pane -p -t "=${name}:" -S -25 2>/dev/null)
+    grep -qE "$WAIT_RE" <<<"$tail" && { flag='!'; WAITING=$((WAITING + 1)); }
+    local shade=""; [ $((i % 2)) = 1 ] && shade="$ZEBRA"
+    if [ "$COMPACT" = 1 ]; then
+      local mark=' ' nc="$WHITE"
+      [ "$name" = "$CURRENT" ] && { mark="${TEAL}${B}▶${R}"; nc="${B}${TEAL}"; }
+      printf '%s%s%s%3s%s %s %s%s%s %s%4s%s%s\n' "$shade" "$mark" "$VIOLET" "$i" "$R" \
+        "$([ "$flag" = '!' ] && printf '%s●%s' "$B$AMBER" "$R" || echo ' ')" \
+        "$nc" "$(fit "$name" $((w - 13)))" "$R" "$qc" "$idle" "$R" "$EOL"
+      continue
+    fi
+    # Skip borders, empty input boxes and coding-agent footer/status lines, so the preview is real output.
+    last=$(sed 's/\xc2\xa0/ /g' <<<"$tail" | grep -vE '^[[:space:]─━═│┃╭╮╰╯>❯-]*$|⏵⏵|shift\+tab|ctx [0-9]|esc to interrupt|^ *(Opus|Sonnet|Haiku|Fable) [0-9]|^[[:space:]]*[─━═]{3,}|^[[:space:]]*\? for shortcuts' | tail -n1)
+    local seen=''; [ "${att:-0}" -gt 0 ] && seen="yes"
+    # fixed part = 69 cells; the preview gets the rest minus one, so the row is exactly one line
+    printf '%s  %s%-3s%s %s%s%s %s%s%s %s%-9s%s %s%-6s%s %s %s%s%s%s\n' "$shade" \
+      "$B$VIOLET" "$i" "$R" "$B$WHITE" "$(fit "$name" 26)" "$R" "$(cmd_colour "$cmd")" "$(fit "$cmd" 8)" "$R" \
+      "$qc" "$idle" "$R" "$TEAL" "$seen" "$R" \
+      "$([ "$flag" = '!' ] && printf '%s● waiting%s' "$B$AMBER" "$R" || printf '         ')" \
+      "$GREY" "$(fit "$last" $((w - 70)))" "$R" "$EOL"
+  done <<<"$out"
+}
+
+pick() {  # $1 = prompt; echoes a session name or nothing
+  local ans; read -re -p "  $1 (number or name): " ans
+  [ -z "$ans" ] && return 1
+  if [[ "$ans" =~ ^[0-9]+$ ]] && [ "$ans" -ge 1 ] && [ "$ans" -le "${#NAMES[@]}" ]; then
+    printf '%s\n' "${NAMES[$((10#$ans - 1))]}"
+  elif tmux has-session -t "=$ans" 2>/dev/null; then
+    printf '%s\n' "$ans"
+  else
+    echo "  no such session: $ans" >&2; return 1
+  fi
+}
+
+# Key hints in the session's own status bar, so they stay visible after it is opened.
+# Per session (set -t), so sessions nobody opens from here keep their own look.
+hint_bar() {
+  local t="=$1:"   # options take a pane-style target; a bare =name is refused
+  tmux set-option -q -t "$t" status on \; \
+    set-option -q -t "$t" status-style 'bg=#1A1D3A,fg=#C8CCF0' \; \
+    set-option -q -t "$t" status-left '#[bg=#2A1E5C,fg=#40E0C8,bold] #S #[default] ' \; \
+    set-option -q -t "$t" status-left-length 40 \; \
+    set-option -q -t "$t" status-right '#[fg=#FFB840,bold]Ctrl-b d#[fg=#8890C0,nobold] menu   #[fg=#FFB840,bold]Ctrl-b s#[fg=#8890C0,nobold] switch   #[fg=#FFB840,bold]Ctrl-b [#[fg=#8890C0,nobold] scroll (q ends) ' \; \
+    set-option -q -t "$t" status-right-length 90 2>/dev/null
+}
+
+target_client() {   # the terminal the sidebar drives: the most recently used tmux client
+  tmux list-clients -F '#{client_activity} #{client_tty}' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2
+}
+
+open_session() {
+  local s="$1"
+  log "open $s"
+  hint_bar "$s"
+  if [ "$SIDEBAR" = 1 ]; then
+    local c; c=$(target_client)
+    if [ -z "$c" ]; then plain bash -c 'echo "  no terminal is showing a session yet: open the right-hand pane first"; read -rsn1 _'; return; fi
+    tmux switch-client -c "$c" -t "=$s"
+  elif [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "=$s"
+  else
+    plain tmux attach-session -t "=$s"
+  fi
+}
+
+# Presets: "label|command" lines from the presets file, else the built-in defaults.
+# An empty command means a plain shell. Lines starting with # and blank lines are ignored.
+PRESET_LABELS=(); PRESET_CMDS=()
+load_presets() {
+  PRESET_LABELS=(); PRESET_CMDS=()
+  local line label cmd
+  if [ -r "$PRESETS" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+      [[ "$line" == *"|"* ]] || continue
+      label="${line%%|*}"; cmd="${line#*|}"
+      [ -n "$label" ] || continue
+      PRESET_LABELS+=("$label"); PRESET_CMDS+=("$cmd")
+    done <"$PRESETS"
+  fi
+  if [ "${#PRESET_LABELS[@]}" -eq 0 ]; then
+    PRESET_LABELS=(shell claude codex agy); PRESET_CMDS=("" "claude --name {name}" "codex" "agy")
+  fi
+}
+
+new_session() {
+  local name dir kind cmd
+  read -re -p "  new session name (letters, digits, . _ -): " name
+  [[ "$name" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "  invalid name"; pause; return; }
+  tmux has-session -t "=$name" 2>/dev/null && { echo "  '$name' already exists"; pause; return; }
+  read -re -i "$HOME" -p "  start in folder: " dir
+  [ -n "$dir" ] || dir="$HOME"; dir="${dir/#\~/$HOME}"
+  [ -d "$dir" ] || { echo "  no such folder: $dir"; pause; return; }
+  load_presets
+  local i n=${#PRESET_LABELS[@]}
+  printf '  run:'
+  for ((i = 0; i < n; i++)); do printf ' %d) %s ' "$((i + 1))" "${PRESET_LABELS[$i]}"; done
+  printf ' %d) other command\n' "$((n + 1))"
+  read -rp "  choose 1-$((n + 1)): " kind
+  [[ "$kind" =~ ^[0-9]+$ ]] && [ "$kind" -ge 1 ] && [ "$kind" -le $((n + 1)) ] || return
+  if [ "$kind" -eq $((n + 1)) ]; then
+    read -re -p "  command: " cmd; [ -n "$cmd" ] || return
+  else
+    cmd="${PRESET_CMDS[$((kind - 1))]//\{name\}/$name}"   # name is validated above: safe to substitute
+  fi
+  if [ -z "$cmd" ]; then
+    tmux new-session -d -s "$name" -c "$dir" || { pause; return; }
+  else
+    # The shell stays after the program exits, so its last output is not lost.
+    tmux new-session -d -s "$name" -c "$dir" -- bash -lc "$cmd; echo; echo '[exited; this is a shell now]'; exec bash -l" || { pause; return; }
+  fi
+  log "new $name dir=$dir preset=$kind"
+  NEW_NAME="$name"
+}
+
+send_line() {
+  local s text; s=$(pick "send a line to") || { pause; return; }
+  read -re -p "  text to type into $s (Enter sends it; empty = just press Enter): " text
+  [ -n "$text" ] && tmux send-keys -t "=${s}:" -l -- "$text"
+  tmux send-keys -t "=${s}:" Enter
+  log "send $s chars=${#text}"   # length only: never log what was typed
+  sleep 0.5; peek_session "$s" 12
+}
+
+peek_session() {
+  local s="${1:-}" n="${2:-40}"
+  [ -n "$s" ] || s=$(pick "peek at") || { pause; return; }
+  echo; echo "  $(bold "── $s (last $n lines) ──")"
+  tmux capture-pane -p -t "=${s}:" -S "-$n" 2>/dev/null | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | tail -n "$n"
+  echo; pause
+}
+
+kill_session() {
+  local s confirm; s=$(pick "close (kill)") || { pause; return; }
+  echo "  $(bold "This stops everything running in '$s' (an agent there is ended, not paused).")"
+  read -re -p "  type the name again to confirm: " confirm
+  [ "$confirm" = "$s" ] || { echo "  not closed"; pause; return; }
+  tmux kill-session -t "=$s" && log "kill $s"
+}
+
+# ── screens ───────────────────────────────────────────────────────────────────
+# Each screen is drawn into a file, then painted over the old one in place (no clear,
+# so no flicker). FIRST_ROW is the screen row of session 1, for mapping clicks.
+paint() { printf '\033[H'; sed "s/\$/$(printf '\033[K')/" "$FRAME"; printf '\033[0m\033[J'; }
+
+draw_menu() {
+  local n; n=$(tmux list-sessions 2>/dev/null | wc -l)
+  echo
+  echo "   ${VIOLET}▄▄▄▄${R}  ${VIOLET}╭───────╮${R}"
+  echo "   ${AMBER}▀▀▀▀${R}  ${VIOLET}│${R} ${TEAL}${B}❯ _${R}   ${VIOLET}│${R}   ${B}${WHITE}t m u x   h u b${R}"
+  echo "   ${VIOLET}▀▀▀▀${R}  ${VIOLET}╰───────╯${R}   ${GREY}${n} sessions · $(date '+%a %H:%M:%S')${R}"
+  echo
+  list_sessions
+  echo
+  [ "$WAITING" -gt 0 ] && echo "  ${B}${AMBER}● ${WAITING} may be waiting for you${R}"
+  echo "  $(key 'click/1-99' open)  $(key n new)  $(key s 'send a line')  $(key p peek)  $(key k close)  $(key q quit)"
+  echo "  ${GREY}inside a session: ${AMBER}Ctrl-b d${GREY} back here · ${AMBER}Ctrl-b s${GREY} switch with previews${R}"
+}
+
+draw_sidebar() {
+  local c; c=$(target_client)
+  CURRENT=""; [ -n "$c" ] && CURRENT=$(tmux display-message -p -c "$c" '#{session_name}' 2>/dev/null)
+  echo " ${VIOLET}▐${AMBER}▐${TEAL}❯${R} ${B}${WHITE}tmux hub${R}  ${GREY}$(date '+%H:%M:%S')${R}"
+  echo " ${VIOLET}$(printf '%.0s─' $(seq 1 $(( $(cols) - 2 ))))${R}"
+  list_sessions
+  echo
+  [ "$WAITING" -gt 0 ] && echo " ${B}${AMBER}● ${WAITING} waiting${R}"
+  echo " ${GREY}click or number = show on right${R}"
+  echo " $(key n new) $(key s send)"
+  echo " $(key p peek) $(key k close)"
+  echo " ${TEAL}▶${GREY} on screen  ${AMBER}●${GREY} waiting${R}"
+}
+
+# Main loop shared by both screens: redraw every 3 s or on resize; act on a key or a click.
+run() {
+  local draw="$1" first="$2" k2
+  mouse_on; clear
+  while true; do
+    "$draw" >"$FRAME"; paint
+    read_action 3 || continue
+    if [ -n "$CLICK" ]; then
+      local idx=$(( CLICK - first + 1 ))
+      [ "$idx" -ge 1 ] && [ "$idx" -le "${#NAMES[@]}" ] && open_session "${NAMES[$((idx - 1))]}"
+      continue
+    fi
+    case "$KEY" in
+      [0-9])
+        IFS= read -rsn1 -t 0.8 k2 && [[ "$k2" =~ [0-9] ]] && KEY="$KEY$k2"
+        KEY=$((10#$KEY))   # "08" is decimal 8, not a bad octal number
+        [ "$KEY" -ge 1 ] && [ "$KEY" -le "${#NAMES[@]}" ] && open_session "${NAMES[$((KEY - 1))]}" ;;
+      n|N) NEW_NAME=""; plain new_session; [ -n "$NEW_NAME" ] && open_session "$NEW_NAME" ;;
+      s|S) plain send_line ;;
+      p|P) plain peek_session ;;
+      k|K) plain kill_session ;;
+      q|Q) exit 0 ;;
+    esac
+    clear
+  done
+}
+
+if [ "${1:-}" = "--sidebar" ]; then
+  SIDEBAR=1; COMPACT=1
+  run draw_sidebar 3          # title, rule, then session rows
+else
+  run draw_menu 7             # blank, 3 banner lines, blank, column header, then rows
+fi

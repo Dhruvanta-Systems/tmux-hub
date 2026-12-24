@@ -41,7 +41,7 @@ bg() { printf '\033[48;2;%s;%s;%sm' "$1" "$2" "$3"; }
 R=$'\033[22;39m'; B=$'\033[1m'; EOL=$'\033[K\033[0m'
 VIOLET=$(fg 132 140 230); AMBER=$(fg 255 184 64); TEAL=$(fg 64 224 200)
 GREY=$(fg 120 126 160); WHITE=$(fg 236 238 255); PINK=$(fg 244 114 182)
-ZEBRA=$(bg 24 27 58); CHIP=$(bg 42 30 92); NOBG=$'\033[49m'
+ZEBRA=$(bg 24 27 58); SELBG=$(bg 58 44 128); CHIP=$(bg 42 30 92); NOBG=$'\033[49m'
 dim() { printf '%s%s%s' "$GREY" "$1" "$R"; }
 bold() { printf '%s%s%s' "$B" "$1" "$R"; }
 key() { printf '%s%s %s %s %s%s%s' "$CHIP" "$B$AMBER" "$1" "$R" "$NOBG" "$GREY$2" "$R"; }
@@ -69,20 +69,25 @@ mouse_off() { printf '\033[?1000l\033[?1006l\033[?25h'; }
 cleanup() { mouse_off; rm -f "$FRAME"; }
 trap cleanup EXIT
 trap ':' WINCH   # a resize interrupts the wait below, so the screen is redrawn at the new width
-# One action: sets KEY (a character) or CLICK (screen row of a left click). Returns 1 on timeout.
+# One action: sets KEY (a character, or enter/up/down/other) or CLICK (screen row of a left click).
+# Returns 1 on timeout.
 read_action() {
   KEY=""; CLICK=""
   local c r seq=""
   IFS= read -rsn1 -t "$1" c || return 1
+  if [ -z "$c" ] || [ "$c" = $'\r' ]; then KEY=enter; return 0; fi
   if [ "$c" != $'\033' ]; then KEY="$c"; return 0; fi
+  KEY=other
   IFS= read -rsn1 -t 0.05 r || { KEY=esc; return 0; }
-  [ "$r" = "[" ] || return 0
+  [ "$r" = "[" ] || [ "$r" = "O" ] || return 0
   IFS= read -rsn1 -t 0.05 r || return 0
+  case "$r" in A) KEY=up; return 0 ;; B) KEY=down; return 0 ;; esac   # arrow keys (CSI or SS3)
   if [ "$r" = "<" ]; then                      # SGR mouse: ESC [ < button ; x ; y (M|m)
     while IFS= read -rsn1 -t 0.05 c; do seq+="$c"; [[ "$c" == [Mm] ]] && break; done
     local b _x y; IFS=';' read -r b _x y <<<"${seq%[Mm]}"
     # Only a plain number is accepted: the row is used in arithmetic, and pasted text can forge a report.
     [ "${seq: -1}" = M ] && [ "$b" = 0 ] && [[ "$y" =~ ^[0-9]{1,4}$ ]] && CLICK=$((10#$y))
+    [ "$b" = 64 ] && KEY=up; [ "$b" = 65 ] && KEY=down   # mouse wheel moves the cursor
     return 0
   fi
   while [[ ! "$r" =~ [A-Za-z~] ]] && IFS= read -rsn1 -t 0.02 r; do :; done   # drain other keys
@@ -94,7 +99,7 @@ plain() { mouse_off; printf '\033[0m'; clear; "$@"; mouse_on; }
 pause() { read -rsn1 -p "$(dim '  press any key')" _; echo; }
 
 # ── sessions ──────────────────────────────────────────────────────────────────
-NAMES=(); SIDEBAR=0; COMPACT=0; CURRENT=""; WAITING=0
+NAMES=(); SIDEBAR=0; COMPACT=0; CURRENT=""; WAITING=0; SEL=1
 list_sessions() {
   NAMES=(); WAITING=0
   # The name goes LAST, so a name that contains the separator still reads whole.
@@ -117,9 +122,11 @@ list_sessions() {
     local tail; tail=$(tmux capture-pane -p -t "=${name}:" -S -25 2>/dev/null)
     grep -qE "$WAIT_RE" <<<"$tail" && { flag='!'; WAITING=$((WAITING + 1)); }
     local shade=""; [ $((i % 2)) = 1 ] && shade="$ZEBRA"
+    local ptr=' '; [ "$i" = "$SEL" ] && { shade="$SELBG"; ptr="${B}${AMBER}❯${R}"; }
     if [ "$COMPACT" = 1 ]; then
       local mark=' ' nc="$WHITE"
       [ "$name" = "$CURRENT" ] && { mark="${TEAL}${B}▶${R}"; nc="${B}${TEAL}"; }
+      [ "$i" = "$SEL" ] && [ "$mark" = ' ' ] && mark="$ptr"
       printf '%s%s%s%3s%s %s %s%s%s %s%4s%s%s\n' "$shade" "$mark" "$VIOLET" "$i" "$R" \
         "$([ "$flag" = '!' ] && printf '%s●%s' "$B$AMBER" "$R" || echo ' ')" \
         "$nc" "$(fit "$name" $((w - 13)))" "$R" "$qc" "$idle" "$R" "$EOL"
@@ -129,7 +136,7 @@ list_sessions() {
     last=$(sed 's/\xc2\xa0/ /g' <<<"$tail" | grep -vE '^[[:space:]─━═│┃╭╮╰╯>❯-]*$|⏵⏵|shift\+tab|ctx [0-9]|esc to interrupt|^ *(Opus|Sonnet|Haiku|Fable) [0-9]|^[[:space:]]*[─━═]{3,}|^[[:space:]]*\? for shortcuts' | tail -n1)
     local seen=''; [ "${att:-0}" -gt 0 ] && seen="yes"
     # fixed part = 69 cells; the preview gets the rest minus one, so the row is exactly one line
-    printf '%s  %s%-3s%s %s%s%s %s%s%s %s%-9s%s %s%-6s%s %s %s%s%s%s\n' "$shade" \
+    printf '%s%s %s%-3s%s %s%s%s %s%s%s %s%-9s%s %s%-6s%s %s %s%s%s%s\n' "$shade" "$ptr" \
       "$B$VIOLET" "$i" "$R" "$B$WHITE" "$(fit "$name" 26)" "$R" "$(cmd_colour "$cmd")" "$(fit "$cmd" 8)" "$R" \
       "$qc" "$idle" "$R" "$TEAL" "$seen" "$R" \
       "$([ "$flag" = '!' ] && printf '%s● waiting%s' "$B$AMBER" "$R" || printf '         ')" \
@@ -157,8 +164,14 @@ hint_bar() {
     set-option -q -t "$t" status-style 'bg=#1A1D3A,fg=#C8CCF0' \; \
     set-option -q -t "$t" status-left '#[bg=#2A1E5C,fg=#40E0C8,bold] #S #[default] ' \; \
     set-option -q -t "$t" status-left-length 40 \; \
-    set-option -q -t "$t" status-right '#[fg=#FFB840,bold]Ctrl-b d#[fg=#8890C0,nobold] menu   #[fg=#FFB840,bold]Ctrl-b s#[fg=#8890C0,nobold] switch   #[fg=#FFB840,bold]Ctrl-b [#[fg=#8890C0,nobold] scroll (q ends) ' \; \
-    set-option -q -t "$t" status-right-length 90 2>/dev/null
+    set-option -q -t "$t" mouse on \; \
+    set-option -q -t "$t" status-right '#[range=user|hubmenu]#[fg=#FFB840,bold] ◂ menu #[fg=#8890C0,nobold]Ctrl-b d#[norange]   #[range=user|hubswitch]#[fg=#FFB840,bold]⇄ switch #[fg=#8890C0,nobold]Ctrl-b s#[norange]   #[range=user|hubscroll]#[fg=#FFB840,bold]↕ scroll #[fg=#8890C0,nobold]Ctrl-b [ (q ends)#[norange] ' \; \
+    set-option -q -t "$t" status-right-length 100 2>/dev/null
+  # Clicks on those labels: one root-table binding, dispatching on the range name. Any other status
+  # click keeps tmux's default (select the clicked window). Fixed strings only; re-applied on every open
+  # because a tmux server restart drops it.
+  tmux bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},hubmenu}' 'detach-client' \
+    "if-shell -F '#{==:#{mouse_status_range},hubswitch}' 'choose-tree -Zs' \"if-shell -F '#{==:#{mouse_status_range},hubscroll}' 'copy-mode' 'select-window -t ='\"" 2>/dev/null
 }
 
 target_client() {   # the terminal the sidebar drives: the most recently used tmux client
@@ -270,7 +283,7 @@ draw_menu() {
   list_sessions
   echo
   [ "$WAITING" -gt 0 ] && echo "  ${B}${AMBER}● ${WAITING} may be waiting for you${R}"
-  echo "  $(key 'click/1-99' open)  $(key n new)  $(key s 'send a line')  $(key p peek)  $(key k close)  $(key q quit)"
+  echo "  $(key '↑↓' move)  $(key 'Enter/click/1-99' open)  $(key n new)  $(key s 'send a line')  $(key p peek)  $(key k close)  $(key q quit)"
   echo "  ${GREY}inside a session: ${AMBER}Ctrl-b d${GREY} back here · ${AMBER}Ctrl-b s${GREY} switch with previews${R}"
 }
 
@@ -282,7 +295,7 @@ draw_sidebar() {
   list_sessions
   echo
   [ "$WAITING" -gt 0 ] && echo " ${B}${AMBER}● ${WAITING} waiting${R}"
-  echo " ${GREY}click or number = show on right${R}"
+  echo " ${GREY}↑↓ + Enter, click or number = show on right${R}"
   echo " $(key n new) $(key s send)"
   echo " $(key p peek) $(key k close)"
   echo " ${TEAL}▶${GREY} on screen  ${AMBER}●${GREY} waiting${R}"
@@ -294,17 +307,22 @@ run() {
   mouse_on; clear
   while true; do
     "$draw" >"$FRAME"; paint
+    [ "$SEL" -gt "${#NAMES[@]}" ] && SEL=${#NAMES[@]}; [ "$SEL" -lt 1 ] && SEL=1
     read_action 3 || continue
     if [ -n "$CLICK" ]; then
       local idx=$(( CLICK - first + 1 ))
-      [ "$idx" -ge 1 ] && [ "$idx" -le "${#NAMES[@]}" ] && open_session "${NAMES[$((idx - 1))]}"
+      [ "$idx" -ge 1 ] && [ "$idx" -le "${#NAMES[@]}" ] && { SEL=$idx; open_session "${NAMES[$((idx - 1))]}"; }
       continue
     fi
     case "$KEY" in
       [0-9])
         IFS= read -rsn1 -t 0.8 k2 && [[ "$k2" =~ [0-9] ]] && KEY="$KEY$k2"
         KEY=$((10#$KEY))   # "08" is decimal 8, not a bad octal number
-        [ "$KEY" -ge 1 ] && [ "$KEY" -le "${#NAMES[@]}" ] && open_session "${NAMES[$((KEY - 1))]}" ;;
+        [ "$KEY" -ge 1 ] && [ "$KEY" -le "${#NAMES[@]}" ] && { SEL=$KEY; open_session "${NAMES[$((KEY - 1))]}"; } ;;
+      up)    [ "$SEL" -gt 1 ] && SEL=$((SEL - 1)); continue ;;
+      down)  [ "$SEL" -lt "${#NAMES[@]}" ] && SEL=$((SEL + 1)); continue ;;
+      enter) [ "${#NAMES[@]}" -ge 1 ] && open_session "${NAMES[$((SEL - 1))]}" ;;
+      other) continue ;;
       n|N) NEW_NAME=""; plain new_session; [ -n "$NEW_NAME" ] && open_session "$NEW_NAME" ;;
       s|S) plain send_line ;;
       p|P) plain peek_session ;;

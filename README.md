@@ -16,7 +16,7 @@ peek at the output, and close sessions safely. One bash script, no daemon, no ne
   4   notes                      vim      2h                             -- INSERT --
 
   ● 1 may be waiting for you
-   click/1-99 open   n new   s send a line   p peek   k close   q quit
+   ↑↓ move   Enter/click/1-99 open   n new   s send a line   p peek   k close   q quit
   inside a session: Ctrl-b d back here · Ctrl-b s switch with previews
 ```
 
@@ -62,15 +62,21 @@ tmux-hub --sidebar    # narrow live list for the left pane of a split
 
 | Key | Action |
 | --- | --- |
-| click, or `1`-`99` | open that session |
+| `↑` `↓` or the mouse wheel | move the cursor |
+| `Enter`, a click, or `1`-`99` | open that session |
 | `n` | new session (name, folder, then a preset or any command) |
 | `s` | send one line of text to a session without opening it, then show its output |
 | `p` | peek at the last lines of a session |
 | `k` | close (kill) a session; you must type its name again to confirm |
 | `q` | quit |
 
-Inside a session: `Ctrl-b d` returns to the menu, `Ctrl-b s` switches with previews. The
-key hints are shown in the status bar of sessions opened from the hub.
+Inside a session: `Ctrl-b d` returns to the menu, `Ctrl-b s` switches with previews,
+`Ctrl-b [` scrolls (`q` ends). Sessions opened from the hub show these as clickable labels
+in their status bar: **menu**, **switch** and **scroll**. To make the labels clickable,
+the hub turns tmux mouse mode on for each session it opens, and adds one root binding
+for status-bar clicks that acts only on those labels (any other status click keeps
+tmux's default). With mouse mode on, the wheel scrolls tmux history; hold Shift while
+dragging to select text for your terminal's clipboard.
 
 ### Sidebar and split
 

@@ -79,6 +79,9 @@ turns tmux mouse mode on for those sessions and adds one server-wide root bindin
 status-bar clicks that acts only on those labels; any other status click keeps tmux's
 default. That binding replaces any custom `MouseDown1Status` binding you set yourself.
 With mouse mode on, hold Shift while dragging to select text for your terminal's clipboard.
+The hooks also apply on a plain `tmux attach`, until the tmux server restarts, and they
+overwrite anything you had in slot 7 of those two hooks. To undo them now:
+`tmux set-hook -gu 'client-attached[7]' \; set-hook -gu 'client-session-changed[7]'`.
 
 ### Sidebar and split
 

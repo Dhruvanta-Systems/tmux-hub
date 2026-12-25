@@ -160,7 +160,7 @@ pick() {  # $1 = prompt; echoes a session name or nothing
 # on the right. Installed as two tmux hooks (attach, and switching session, including through
 # tmux's own picker), so every session you reach looks the same. Hook slot [7] leaves other hooks
 # alone. Fixed strings only: no session name or terminal text is ever put into a command.
-HUB_LOOK='set-option status on ; set-option mouse on ; set-option status-style "bg=#1A1D3A,fg=#C8CCF0" ; set-option status-left "#[bg=#2A1E5C,fg=#40E0C8,bold] #S #[default] " ; set-option status-left-length 40 ; set-option status-right "#[range=user|hubmenu]#[fg=#FFB840,bold] ◂ menu #[fg=#8890C0,nobold]Ctrl-b d#[norange]   #[range=user|hubswitch]#[fg=#FFB840,bold]⇄ switch #[fg=#8890C0,nobold]Ctrl-b s#[norange] " ; set-option status-right-length 80'
+HUB_LOOK='set-option status on ; set-option mouse on ; set-option status-style "bg=#1A1D3A,fg=#C8CCF0" ; set-option status-left "#{?pane_in_mode,#[bg=#FFB840]#[fg=#1A1D3A]#[bold] SCROLLING — press q to go back #[default] ,#[bg=#2A1E5C]#[fg=#40E0C8]#[bold] #S #[default] }" ; set-option status-left-length 60 ; set-option status-right "#[range=user|hubmenu]#[fg=#FFB840,bold] ◂ menu #[fg=#8890C0,nobold]Ctrl-b d#[norange]   #[range=user|hubswitch]#[fg=#FFB840,bold]⇄ switch #[fg=#8890C0,nobold]Ctrl-b s#[norange] " ; set-option status-right-length 80'
 hint_bar() {
   tmux set-hook -g 'client-attached[7]' "$HUB_LOOK" \; \
     set-hook -g 'client-session-changed[7]' "$HUB_LOOK" 2>/dev/null

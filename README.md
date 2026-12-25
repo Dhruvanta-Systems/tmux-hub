@@ -72,6 +72,8 @@ tmux-hub --sidebar    # narrow live list for the left pane of a split
 
 Inside a session: `Ctrl-b d` returns to the menu, `Ctrl-b s` switches with previews,
 `Ctrl-b [` scrolls back through earlier output (`q` ends; the mouse wheel does the same).
+While scrolling, typing goes to tmux rather than the program, so the status bar turns
+amber and reads **SCROLLING — press q to go back** until you leave.
 The status bar shows **menu** and **switch** as clickable labels. The hub adds this look
 through two tmux hooks (slot 7 of `client-attached` and `client-session-changed`), so
 every session you reach, including through tmux's own picker, looks the same. It also

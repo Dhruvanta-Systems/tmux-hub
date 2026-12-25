@@ -164,8 +164,9 @@ HUB_LOOK='set-option status on ; set-option mouse on ; set-option status-style "
 hint_bar() {
   tmux set-hook -g 'client-attached[7]' "$HUB_LOOK" \; \
     set-hook -g 'client-session-changed[7]' "$HUB_LOOK" 2>/dev/null
-  # The session being opened gets the look now too (the hooks fire on the attach/switch itself).
-  tmux if-shell -F -t "=$1:" 1 "$HUB_LOOK" 2>/dev/null
+  # No direct styling here: run from outside tmux, if-shell -t does not scope the set-option
+  # commands to that session, so it styled whichever session was current (KAN-6516). The hooks
+  # above fire on the attach or switch that follows and style the right one.
   # Clicks on the two labels: one root binding dispatching on the range name; any other status
   # click keeps tmux's default (select the clicked window). Re-applied on every open, because a
   # tmux server restart drops it.
